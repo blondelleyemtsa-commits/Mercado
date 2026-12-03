@@ -690,6 +690,52 @@ async function sendMail(to, subject, text, html) {
   } catch (e) { console.error('mail:', e.message); return false; }
 }
 
+/* ---------- META ADS : Pixel (navigateur) + API Conversions (serveur) ----------
+   Variables Render : META_PIXEL_ID (obligatoire), META_ACCESS_TOKEN (API Conversions, recommandé),
+   META_TEST_EVENT_CODE (optionnel, pour l'onglet « Tester les événements » de Meta).
+   L'achat est envoyé par le serveur à la confirmation du paiement ; son event_id = numéro de commande,
+   identique à celui du Pixel, donc Meta ne le compte qu'une seule fois. */
+const META_PIXEL_ID = String(E.META_PIXEL_ID || '').trim();
+const META_TOKEN = String(E.META_ACCESS_TOKEN || '').trim();
+const META_VERSION = String(E.META_API_VERSION || 'v21.0').trim();
+const sha = v => crypto.createHash('sha256').update(String(v || '').trim().toLowerCase()).digest('hex');
+const cleanMeta = m => ({ fbp: String((m || {}).fbp || '').slice(0, 120), fbc: String((m || {}).fbc || '').slice(0, 200) });
+let metaLastResult = 'aucun envoi pour le moment';
+async function metaPurchase(o) {
+  if (!META_PIXEL_ID || !META_TOKEN || !o || o.metaSent) return false;
+  const c = o.customer || {}, mt = o.meta || {};
+  const user = {};
+  if (okEmail(c.email)) user.em = [sha(c.email)];
+  const ph = String(c.phone || '').replace(/\D/g, ''); if (ph) user.ph = [sha(ph)];
+  const fn = String(c.name || '').trim().split(/\s+/);
+  if (fn[0]) user.fn = [sha(fn[0])]; if (fn.length > 1) user.ln = [sha(fn[fn.length - 1])];
+  if (c.city) user.ct = [sha(c.city.replace(/\s+/g, ''))];
+  if (c.country) user.country = [sha(c.country)];
+  user.external_id = [sha(o.orderId)];
+  if (mt.fbp) user.fbp = mt.fbp; if (mt.fbc) user.fbc = mt.fbc;
+  if (mt.ip) user.client_ip_address = mt.ip; if (mt.ua) user.client_user_agent = mt.ua;
+  const body = { data: [{
+    event_name: 'Purchase', event_time: Math.floor(Date.now() / 1000), event_id: String(o.orderId), action_source: 'website',
+    event_source_url: (E.PUBLIC_BASE_URL || '').replace(/\/$/, '') + '/', user_data: user,
+    custom_data: { currency: 'USD', value: Math.round(Number(o.total || 0) * 100) / 100, order_id: String(o.orderId), content_type: 'product',
+      contents: (o.items || []).map(i => ({ id: String(i.id), quantity: Number(i.qty) || 1 })), num_items: (o.items || []).reduce((n, i) => n + (Number(i.qty) || 1), 0) }
+  }] };
+  if (E.META_TEST_EVENT_CODE) body.test_event_code = String(E.META_TEST_EVENT_CODE);
+  try {
+    const r = await fetch(`https://graph.facebook.com/${META_VERSION}/${encodeURIComponent(META_PIXEL_ID)}/events?access_token=${encodeURIComponent(META_TOKEN)}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(10000) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { metaLastResult = `HTTP ${r.status} : ${String(d.error?.message || '').slice(0, 160)}`; console.error('Meta CAPI:', metaLastResult); return false; }
+    metaLastResult = `ok (${d.events_received || 0} événement reçu) à ${new Date().toISOString()}`;
+    return true;
+  } catch (e) { metaLastResult = 'erreur réseau : ' + String(e.message).slice(0, 120); console.error('Meta CAPI:', e.message); return false; }
+}
+// Configuration publique pour le site (l'identifiant du Pixel n'est pas secret).
+app.get('/api/config', (req, res) => { res.setHeader('Cache-Control', 'public, max-age=300'); res.json({ ok: true, metaPixelId: META_PIXEL_ID }); });
+// Diagnostic : /api/meta-status (aucun secret affiché)
+app.get('/api/meta-status', limit('ms', 10, 3600000), (req, res) => res.json({
+  pixelConfigure: !!META_PIXEL_ID, apiConversionsConfiguree: !!META_TOKEN, modeTest: !!E.META_TEST_EVENT_CODE, dernierEnvoiAchat: metaLastResult }));
+
 /* ---------- COMMANDES ---------- */
 async function refreshPrice(id, variantId = '') {
   const loc = localCatalog().find(x => x.id === String(id));
@@ -748,7 +794,8 @@ app.post('/api/order', limit('od', 30, 3600000), async (req, res) => {
     const order = {
       orderId: cleanId(b.orderId), customer: cleanCustomer(b.customer), items,
       total: verifiedTotal, profitUsd: PROFIT_USD * items.reduce((n, i) => n + i.qty, 0),
-      status: pay?.paid ? 'paid' : 'pending', createdAt: new Date().toISOString()
+      status: pay?.paid ? 'paid' : 'pending', createdAt: new Date().toISOString(),
+      meta: { ...cleanMeta(b.meta), ip: String(req.ip || '').slice(0, 64), ua: String(req.get('user-agent') || '').slice(0, 250) }
     };
     const orders = rd('orders.json', []);
     if (!orders.some(o => o.orderId === order.orderId)) {
@@ -843,6 +890,7 @@ async function settleCamerPay(orderId) {
   if (o && o.status !== 'paid') {
     o.status = 'paid'; o.paidAt = p.paidAt; wr('orders.json', orders);
     telegram(orderText(o, '✅ PAYÉ CamerPay ' + p.amount + ' XAF —'));
+    metaPurchase(o).then(ok => { if (ok) { const l = rd('orders.json', []), x = l.find(y => y.orderId === o.orderId); if (x) { x.metaSent = true; wr('orders.json', l); } } }).catch(() => {});
   }
   return true;
 }
@@ -996,7 +1044,7 @@ app.get('/api/cj-debug', limit('cd', 10, 3600000), async (req, res) => {
 });
 
 app.get('/api/health', (req, res) => res.json({ ok: true, time: new Date().toISOString(),
-  config: { cj: !!(E.CJ_API_KEY || E.CJ_ACCESS_TOKEN), camerpPay: !!E.CAMERPAY_TOKEN, camerpPayWebhook: !!E.CAMERPAY_CALLBACK_SECRET, telegram: !!E.TELEGRAM_BOT_TOKEN, mail: MAIL_ON } }));
+  config: { cj: !!(E.CJ_API_KEY || E.CJ_ACCESS_TOKEN), camerpPay: !!E.CAMERPAY_TOKEN, camerpPayWebhook: !!E.CAMERPAY_CALLBACK_SECRET, telegram: !!E.TELEGRAM_BOT_TOKEN, mail: MAIL_ON, meta: !!META_PIXEL_ID } }));
 // Une route API inconnue doit rester une erreur JSON, jamais renvoyer index.html.
 app.use('/api', (req, res) => res.status(404).json({ ok: false, error: 'Route API introuvable' }));
 
@@ -1015,7 +1063,7 @@ app.use((e, req, res, next) => {
   res.status(500).json({ ok: false, error: 'Erreur interne' });
 });
 
-if (E.MERCADO_TEST) module.exports = { interleave, rankCool, HOME_MIX, cjItems, homeItems, num, mapCJ, cjDetail, rank, present, keywords, settleCamerPay, cleanCustomer, cmPhone, toPay, serverTotal, imgSize };
+if (E.MERCADO_TEST) module.exports = { interleave, rankCool, HOME_MIX, cjItems, homeItems, num, mapCJ, cjDetail, rank, present, keywords, settleCamerPay, cleanCustomer, cmPhone, toPay, serverTotal, imgSize, metaPurchase };
 else app.listen(PORT, '0.0.0.0', () => {
   console.log(`MERCADO port ${PORT} | marge ${PROFIT_USD} USD | CamerPay ${CAMERPAY_TOKEN ? 'configuré' : 'non configuré'}`);
   // Préchargement : accueil d'abord, puis les autres catégories une par une en arrière-plan.
